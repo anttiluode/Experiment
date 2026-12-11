@@ -1,185 +1,522 @@
 """Live local embodied explorer. See LIVE.md."""
-import argparse, base64, io, json, math, random, threading, time
-from pathlib import Path
+import argparse
+import base64
+import io
+import json
+import math
+import random
+import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
 import numpy as np
 import torch
-from torch import nn
+import torch.nn.functional as F
 from PIL import Image, ImageDraw
-from buddy.brain import load
-from buddy.qwen import resid_module, out_tensor, replace_out
+from torch import nn
 
-def unit(x): return torch.nn.functional.normalize(x.float(),dim=-1)
-A=torch.tensor([[0,0],[1,0],[-1,0],[0,1],[0,-1],[.7,.7],[.7,-.7]])
-NAMES=["wait","forward","back","right","left","forward right","forward left"]
+from buddy.brain import load
+from buddy.qwen import out_tensor, replace_out, resid_module
+
+
+def unit(x):
+    return F.normalize(x.float(), dim=-1)
+
+
+A = torch.tensor([
+    [0.0, 0.0],
+    [1.0, 0.0],
+    [-1.0, 0.0],
+    [0.0, 1.0],
+    [0.0, -1.0],
+    [0.7, 0.7],
+    [0.7, -0.7],
+])
+NAMES = ["wait", "forward", "back", "right", "left", "forward right", "forward left"]
+OPPOSITE = {1: 2, 2: 1, 3: 4, 4: 3, 5: 6, 6: 5}
+
 
 class Room:
-    def __init__(self,photos):
-        self.photos=photos
-        self.objects=[(3.4*math.sin(i*2*math.pi/len(photos)),3.4*math.cos(i*2*math.pi/len(photos)),p) for i,p in enumerate(photos)]
-        self.pose=np.zeros(3)
-    def move(self,a):
-        x,z,y=self.pose; y+=float(a[1])*.24
-        x+=math.sin(y)*float(a[0])*.28; z+=math.cos(y)*float(a[0])*.28
-        self.pose=np.array([np.clip(x,-2.8,2.8),np.clip(z,-2.8,2.8),y])
-    def frame(self):
-        im=Image.new("RGB",(224,224),(125,155,175)); d=ImageDraw.Draw(im)
-        d.rectangle((0,112,224,224),fill=(115,105,90))
-        x,z,y=self.pose; c,s=math.cos(y),math.sin(y)
-        visible=[]
-        for X,Z,p in self.objects:
-            X,Z=X-x,Z-z; u,v=c*X-s*Z,s*X+c*Z
-            if v>.25: visible.append((v,u,p))
-        for v,u,p in sorted(visible,key=lambda t:-t[0]):
-            size=min(300,int(130/v)); left=int(112+115*u/v-size/2); top=112-size//2
-            if left<224 and left+size>0: im.paste(p.resize((size,size)),(left,top))
+    def __init__(self, photos):
+        self.photos = photos
+        n = len(photos)
+        self.objects = [
+            (3.4 * math.sin(i * 2 * math.pi / n), 3.4 * math.cos(i * 2 * math.pi / n), p)
+            for i, p in enumerate(photos)
+        ]
+        self.pose = np.zeros(3)
+
+    @staticmethod
+    def step_pose(pose, a):
+        x, z, y = float(pose[0]), float(pose[1]), float(pose[2])
+        y += float(a[1]) * 0.24
+        x += math.sin(y) * float(a[0]) * 0.28
+        z += math.cos(y) * float(a[0]) * 0.28
+        return np.array([np.clip(x, -2.8, 2.8), np.clip(z, -2.8, 2.8), y])
+
+    def move(self, a):
+        self.pose = self.step_pose(self.pose, a)
+
+    def frame(self, pose=None):
+        pose = self.pose if pose is None else pose
+        im = Image.new("RGB", (224, 224), (125, 155, 175))
+        d = ImageDraw.Draw(im)
+        d.rectangle((0, 112, 224, 224), fill=(115, 105, 90))
+        x, z, y = pose
+        c, s = math.cos(y), math.sin(y)
+        visible = []
+        for X, Z, p in self.objects:
+            dx, dz = X - x, Z - z
+            u, v = c * dx - s * dz, s * dx + c * dz
+            if v > 0.25:
+                visible.append((v, u, p))
+        for v, u, p in sorted(visible, key=lambda t: -t[0]):
+            size = min(300, int(130 / v))
+            left = int(112 + 115 * u / v - size / 2)
+            top = 112 - size // 2
+            if left < 224 and left + size > 0:
+                im.paste(p.resize((size, size)), (left, top))
         return im
 
+
 class Eye:
-    def __init__(self,dev):
+    def __init__(self, dev):
         from transformers import AutoImageProcessor, ViTForImageClassification
-        name="facebook/deit-small-patch16-224"
-        self.proc=AutoImageProcessor.from_pretrained(name)
-        self.model=ViTForImageClassification.from_pretrained(name,attn_implementation="eager").to(dev).eval().requires_grad_(False)
-        self.dev=dev; self.layer=9
+
+        name = "facebook/deit-small-patch16-224"
+        self.proc = AutoImageProcessor.from_pretrained(name)
+        self.model = (
+            ViTForImageClassification.from_pretrained(name, attn_implementation="eager")
+            .to(dev)
+            .eval()
+            .requires_grad_(False)
+        )
+        self.dev = dev
+        self.layer = 9
+
     @torch.no_grad()
-    def state(self,im):
-        x=self.proc(images=im,return_tensors="pt").pixel_values.to(self.dev)
-        h=self.model.vit.embeddings(x)
-        for b in self.model.vit.encoder.layer[:self.layer]:
-            h=b(h); h=h[0] if isinstance(h,tuple) else h
+    def state(self, ims):
+        x = self.proc(images=ims, return_tensors="pt").pixel_values.to(self.dev)
+        h = self.model.vit.embeddings(x)
+        for b in self.model.vit.encoder.layer[: self.layer]:
+            h = b(h)
+            h = h[0] if isinstance(h, tuple) else h
         return h
-    def encode(self,im): return self.state(im)[:,1:].mean(1)[0].float()
-    def grads(self,im,ids):
-        h=self.state(im); delta=torch.zeros(h.shape[-1],device=self.dev,requires_grad=True)
-        z=torch.cat([h[:,:1],h[:,1:]+delta],1)
-        for b in self.model.vit.encoder.layer[self.layer:]:
-            z=b(z); z=z[0] if isinstance(z,tuple) else z
-        scores=self.model.classifier(self.model.vit.layernorm(z)[:,0])[0,ids]
-        rows=[]
+
+    def encode_batch(self, ims, batch_size=32):
+        out = []
+        for i in range(0, len(ims), batch_size):
+            out.append(self.state(ims[i : i + batch_size])[:, 1:].mean(1).float())
+        return torch.cat(out, dim=0)
+
+    def encode(self, im):
+        return self.encode_batch([im])[0]
+
+    def grads(self, im, ids):
+        h = self.state([im])
+        delta = torch.zeros(h.shape[-1], device=self.dev, requires_grad=True)
+        z = torch.cat([h[:, :1], h[:, 1:] + delta], 1)
+        for b in self.model.vit.encoder.layer[self.layer :]:
+            z = b(z)
+            z = z[0] if isinstance(z, tuple) else z
+        scores = self.model.classifier(self.model.vit.layernorm(z)[:, 0])[0, ids]
+        rows = []
         for batch in scores.split(8):
-            rows.append(torch.autograd.grad(batch,delta,torch.eye(len(batch),device=self.dev),is_grads_batched=True,retain_graph=True)[0])
+            rows.append(
+                torch.autograd.grad(
+                    batch,
+                    delta,
+                    torch.eye(len(batch), device=self.dev),
+                    is_grads_batched=True,
+                    retain_graph=True,
+                )[0]
+            )
         return torch.cat(rows).detach()
 
-def fit(q,v):
-    q,v=unit(q),unit(v); q=q-q.mean(0); v=v-v.mean(0)
-    u,s,w=torch.linalg.svd(q.T@v,full_matrices=False)
-    k=int((s>s.max()*1e-5).sum()); return u[:,:k]@w[:k]
+
+class ForwardNet(nn.Module):
+    """Low-rank action-conditioned visual delta predictor."""
+
+    def __init__(self, d, n_actions, hidden=48):
+        super().__init__()
+        self.enc = nn.Linear(d, hidden)
+        self.act = nn.Linear(n_actions, hidden, bias=False)
+        self.dec = nn.Linear(hidden, d)
+
+    def forward(self, x_norm, a_onehot):
+        return self.dec(F.gelu(self.enc(x_norm) + self.act(a_onehot)))
+
+
+def fit(q, v):
+    q, v = unit(q), unit(v)
+    q = q - q.mean(0)
+    v = v - v.mean(0)
+    u, s, w = torch.linalg.svd(q.T @ v, full_matrices=False)
+    k = int((s > s.max() * 1e-5).sum())
+    return u[:, :k] @ w[:k]
+
 
 def jpg(im):
-    b=io.BytesIO(); im.save(b,format="JPEG"); return base64.b64encode(b.getvalue()).decode()
+    b = io.BytesIO()
+    im.save(b, format="JPEG")
+    return base64.b64encode(b.getvalue()).decode()
+
 
 def main():
-    p=argparse.ArgumentParser(); p.add_argument("--photos",default="photos"); p.add_argument("--samples",type=int,default=240); p.add_argument("--port",type=int,default=7861); p.add_argument("--device",default="cuda" if torch.cuda.is_available() else "cpu"); p.add_argument("--pack",default=""); p.add_argument("--seed",type=int,default=0); a=p.parse_args()
-    torch.manual_seed(a.seed); np.random.seed(a.seed); random.seed(a.seed)
-    paths=[x for x in sorted(Path(a.photos).glob("*")) if x.suffix.lower() in (".jpg",".jpeg",".png",".webp")]
-    if len(paths)<4: raise SystemExit("Put at least four real object photos in photos/ (jpg/png).")
-    photos=[Image.open(x).convert("RGB").resize((224,224)) for x in paths]
-    room=Room(photos); eye=Eye(a.device)
-    X=[]; Y=[]; U=[]
-    for i in range(max(20,a.samples)):
-        room.pose=np.array([*np.random.uniform(-2,2,2),np.random.uniform(-math.pi,math.pi)])
-        v=eye.encode(room.frame()); j=random.randrange(len(A)); room.move(A[j]); w=eye.encode(room.frame())
-        X.append(v); Y.append(w-v); U.append(A[j])
-        if i%30==0: print("babbling",i,flush=True)
-    X,Y,U=torch.stack(X),torch.stack(Y),torch.stack(U).to(a.device)
-    center=X.mean(0); scale=(X-center).square().mean().sqrt().clamp_min(.001)
-    net=nn.Sequential(nn.Linear(X.shape[1]+2,192),nn.GELU(),nn.Linear(192,X.shape[1])).to(a.device)
-    def pred(x,u): return net(torch.cat([(x-center)/scale,u],-1))*scale
-    cut=int(len(X)*.8); opt=torch.optim.Adam(net.parameters(),lr=.002)
-    for i in range(400):
-        ix=torch.randint(cut,(64,),device=a.device); loss=(pred(X[ix],U[ix])-Y[ix]).square().mean()
-        opt.zero_grad(); loss.backward(); opt.step()
-    with torch.no_grad(): mse=float((pred(X[cut:],U[cut:])-Y[cut:]).square().mean()); zero=float(Y[cut:].square().mean())
-    print("forward MSE",mse,"zero",zero)
-    brain=load(a.pack,a.device,"bfloat16" if a.device=="cuda" else "float32")
-    pairs={}
-    for i,label in eye.model.config.id2label.items():
+    p = argparse.ArgumentParser()
+    p.add_argument("--photos", default="photos")
+    p.add_argument("--samples", type=int, default=480)
+    p.add_argument("--port", type=int, default=7861)
+    p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    p.add_argument("--pack", default="")
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--lookahead", choices=("exact", "learned"), default="exact")
+    p.add_argument("--eye_gain", type=float, default=0.45)
+    a = p.parse_args()
+
+    torch.manual_seed(a.seed)
+    np.random.seed(a.seed)
+    random.seed(a.seed)
+
+    paths = [
+        x for x in sorted(Path(a.photos).glob("*"))
+        if x.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp")
+    ]
+    if len(paths) < 4:
+        raise SystemExit("Put at least four real object photos in photos/ (jpg/png).")
+    photos = [Image.open(x).convert("RGB").resize((224, 224)) for x in paths]
+
+    room = Room(photos)
+    eye = Eye(a.device)
+
+    # 1. Batched motor babbling for room centering and learned forward predictor
+    n_samples = max(60, a.samples)
+    before_ims, after_ims, act_idx = [], [], []
+    for i in range(n_samples):
+        room.pose = np.array([*np.random.uniform(-2.2, 2.2, 2), np.random.uniform(-math.pi, math.pi)])
+        j = random.randrange(1, len(A))
+        before_ims.append(room.frame())
+        room.move(A[j])
+        after_ims.append(room.frame())
+        act_idx.append(j)
+    print(f"encoding {n_samples} babble transitions...", flush=True)
+    X = eye.encode_batch(before_ims)
+    W = eye.encode_batch(after_ims)
+    Y = W - X
+    J = torch.tensor(act_idx, device=a.device, dtype=torch.long)
+    U_oh = F.one_hot(J, num_classes=len(A)).float()
+
+    center = X.mean(0)
+    scale = (X - center).square().mean().sqrt().clamp_min(1e-3)
+    net = ForwardNet(X.shape[1], len(A), hidden=48).to(a.device)
+
+    def pred_delta(x, a_onehot):
+        return net((x - center) / scale, a_onehot) * scale
+
+    cut = int(len(X) * 0.8)
+    opt = torch.optim.AdamW(net.parameters(), lr=3e-3, weight_decay=0.05)
+    for _ in range(500):
+        ix = torch.randint(cut, (min(64, cut),), device=a.device)
+        loss = (pred_delta(X[ix], U_oh[ix]) - Y[ix]).square().mean()
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+    net.eval()
+    with torch.no_grad():
+        mse = float((pred_delta(X[cut:], U_oh[cut:]) - Y[cut:]).square().mean())
+        zero = float(Y[cut:].square().mean())
+    print(f"forward MSE {mse:.4f} (zero baseline {zero:.4f})", flush=True)
+
+    # 2. Load Qwen + J-lens pack and fit DeiT <-> Qwen Procrustes bridge
+    brain = load(a.pack, a.device, "bfloat16" if a.device == "cuda" else "float32")
+    sd_lab = brain.reader.sd.clamp_min(brain.reader.sd.median())
+
+    bad_ids = []
+    for tok_str in ("<think>", "</think>", "<|im_start|>"):
+        tid = brain.tok.convert_tokens_to_ids(tok_str)
+        if isinstance(tid, int) and tid >= 0 and tid != getattr(brain.tok, "unk_token_id", None):
+            bad_ids.append([tid])
+
+    pairs = {}
+    for i, label in eye.model.config.id2label.items():
         for w in label.lower().split(","):
-            w=w.strip()
-            if w.isalpha() and w in brain.reader.index and w not in pairs: pairs[w]=int(i); break
-    words=list(pairs); ids=list(pairs.values())
-    if len(words)<20: raise RuntimeError("Too few anchors")
-    V=torch.stack([eye.grads(im,ids) for im in photos[:8]]).mean(0)
-    Q=torch.stack([brain.reader.V[brain.reader.index[w]].float() for w in words])
-    ix=torch.randperm(len(words),device=a.device); cut=int(.8*len(words)); tr,te=ix[:cut],ix[cut:]
-    R=fit(Q[tr],V[tr]); S=fit(Q[tr],V[tr[torch.randperm(len(tr),device=a.device)]])
-    qm=unit(Q[tr]).mean(0); vm=unit(V[tr]).mean(0)
-    def score(M): return float((unit((unit(Q[te])-qm)@M)*unit(unit(V[te])-vm)).sum(1).mean())
-    metrics=dict(forward_mse=mse,zero_mse=zero,anchors=len(words),heldout_real=score(R),heldout_shuffled=score(S))
-    print(metrics,flush=True)
-    lock=threading.Lock(); state=dict(mode="real",fatigue=.4,paused=False,nudge="",frame="",thought="",seeing=[],trail=[],metrics=metrics,step=0,action="wait",error=0,objects=[[x,z] for x,z,_ in room.objects])
-    page=Path(__file__).with_name("live.html").read_bytes()
+            w = w.strip()
+            if w.isalpha() and w in brain.reader.index and w not in pairs:
+                pairs[w] = int(i)
+                break
+    words = list(pairs)
+    ids = list(pairs.values())
+    if len(words) < 20:
+        raise RuntimeError("Too few anchors")
+
+    V = torch.stack([eye.grads(im, ids) for im in photos[:8]]).mean(0)
+    Q = torch.stack([brain.reader.V[brain.reader.index[w]].float() for w in words])
+    ix = torch.randperm(len(words), device=a.device)
+    cut = int(0.8 * len(words))
+    tr, te = ix[:cut], ix[cut:]
+    R = fit(Q[tr], V[tr])
+    S = fit(Q[tr], V[tr[torch.randperm(len(tr), device=a.device)]])
+    qm = unit(Q[tr]).mean(0)
+    vm = unit(V[tr]).mean(0)
+
+    def bridge_score(M):
+        return float((unit((unit(Q[te]) - qm) @ M) * unit(unit(V[te]) - vm)).sum(1).mean())
+
+    metrics = dict(
+        lookahead=a.lookahead,
+        forward_mse=round(mse, 5),
+        zero_mse=round(zero, 5),
+        anchors=len(words),
+        heldout_real=round(bridge_score(R), 4),
+        heldout_shuffled=round(bridge_score(S), 4),
+    )
+    print(metrics, flush=True)
+
+    # 3. Local web server
+    lock = threading.Lock()
+    state = dict(
+        mode="real",
+        fatigue=0.8,
+        paused=False,
+        nudge="",
+        frame="",
+        thought="",
+        seeing=[],
+        trail=[],
+        metrics=metrics,
+        step=0,
+        action="wait",
+        error=0.0,
+        sensory_effect=0.0,
+        scores=[],
+        objects=[[x, z] for x, z, _ in room.objects],
+    )
+    page = Path(__file__).with_name("live.html").read_bytes()
+
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
-            if self.path=="/": data=page; typ="text/html"
-            elif self.path=="/state":
-                with lock: data=json.dumps(state).encode()
-                typ="application/json"
-            else: self.send_error(404); return
-            self.send_response(200); self.send_header("Content-Type",typ); self.send_header("Cache-Control","no-store"); self.end_headers(); self.wfile.write(data)
-        def do_POST(self):
-            if self.path!="/control": self.send_error(404); return
-            try:
-                n=int(self.headers.get("Content-Length",0))
-                if not 0<n<=4096: raise ValueError()
-                d=json.loads(self.rfile.read(n))
+            if self.path == "/":
+                data, typ = page, "text/html"
+            elif self.path == "/state":
                 with lock:
-                    if d.get("mode") in ("real","shuffled","blind","zero"): state["mode"]=d["mode"]
-                    if "fatigue" in d: state["fatigue"]=max(0,min(2,float(d["fatigue"])))
-                    if "paused" in d: state["paused"]=bool(d["paused"])
-                    if "nudge" in d: state["nudge"]=str(d["nudge"])[:300]
-                self.send_response(204); self.end_headers()
-            except Exception: self.send_error(400)
-        def log_message(self,*args): pass
-    server=ThreadingHTTPServer(("127.0.0.1",a.port),Handler); threading.Thread(target=server.serve_forever,daemon=True).start()
-    print("Open http://127.0.0.1:"+str(a.port),flush=True)
-    room.pose=np.zeros(3); fatigue=torch.zeros_like(center); goal=torch.zeros_like(center); previous_mode=None; last=0; expected=None; trail=[]
-    carrier="I am here. I wonder what comes next."
-    def think(v,M,blind,nudge):
-        ids=brain.tok(carrier+(" "+nudge if nudge else ""),return_tensors="pt").input_ids.to(a.device)
-        # Compare with identical text carrier without vision; only the first slot receives the push.
-        push=unit((v-center)@M.T@brain.R)*float(brain.hbar)*.15
-        if blind: push.zero_()
-        def hook(m,args,o):
-            h=out_tensor(o).clone(); h[:,0]+=push.to(h.dtype); return replace_out(o,h)
-        with torch.no_grad():
-            base=brain.model.model(input_ids=ids,output_hidden_states=True,use_cache=False).hidden_states[brain.l_read][0,-1].float()
-            handle=resid_module(brain.model,brain.l_steer).register_forward_hook(hook)
+                    data = json.dumps(state).encode()
+                typ = "application/json"
+            else:
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", typ)
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_POST(self):
+            if self.path != "/control":
+                self.send_error(404)
+                return
             try:
-                h=brain.model.model(input_ids=ids,output_hidden_states=True,use_cache=False).hidden_states[brain.l_read][0,-1].float()
-                out=brain.model.generate(ids,max_new_tokens=28,do_sample=False,pad_token_id=brain.tok.eos_token_id,use_cache=False)
-            finally: handle.remove()
-        # Separate sensory contribution from text-only nudge. Blind retains outgoing text goal.
-        gist=h-brain.mu
-        g=(unit(gist)-qm)@M
-        seeing=brain.reader.frame(h[None,:],K=6)[2]
-        return unit(g),brain.tok.decode(out[0,ids.shape[1]:],skip_special_tokens=True),seeing,float((h-base).norm())
+                n = int(self.headers.get("Content-Length", 0))
+                if not 0 < n <= 4096:
+                    raise ValueError()
+                d = json.loads(self.rfile.read(n))
+                with lock:
+                    if d.get("mode") in ("real", "shuffled", "blind", "zero"):
+                        state["mode"] = d["mode"]
+                    if "fatigue" in d:
+                        state["fatigue"] = max(0.0, min(2.0, float(d["fatigue"])))
+                    if "paused" in d:
+                        state["paused"] = bool(d["paused"])
+                    if "nudge" in d:
+                        state["nudge"] = str(d["nudge"]).strip()[:300]
+                self.send_response(204)
+                self.end_headers()
+            except Exception:
+                self.send_error(400)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", a.port), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    print("Open http://127.0.0.1:" + str(a.port), flush=True)
+
+    # 4. Two-speed embodied loop
+    room.pose = np.zeros(3)
+    fatigue = torch.zeros_like(center)
+    goal = torch.zeros_like(center)
+    previous_mode = None
+    previous_nudge = ""
+    last_think = 0.0
+    expected = None
+    last_action = 0
+    trail = [room.pose.tolist()]
+    history = []
+    all_actions_oh = torch.eye(len(A), device=a.device)
+
+    def decode_delta_words(delta_vec, k=6):
+        if delta_vec.norm().item() < 1e-6:
+            return []
+        z = brain.reader.raw(delta_vec[None].to(brain.reader.V.device))[0] / sd_lab
+        return [brain.reader.words[int(i)] for i in torch.topk(z, k)[1]]
+
+    def think(v, M, blind, nudge):
+        opener = "I am moving around a quiet room, noticing what catches my eye."
+        tail = " ".join(history[-2:])
+        prompt = opener + (" " + tail if tail else "")
+        nudge_prefix_len = len(brain.tok.encode(prompt, add_special_tokens=False))
+        if nudge:
+            prompt = prompt + " " + nudge
+        ids_t = brain.tok(prompt, return_tensors="pt").input_ids.to(a.device)
+
+        push = unit((v - center) @ M.T @ brain.R) * float(brain.hbar) * a.eye_gain
+        if blind:
+            push.zero_()
+
+        def hook(m, args, o):
+            h = out_tensor(o).clone()
+            h = h + push.to(h.dtype)
+            return replace_out(o, h)
+
+        with torch.no_grad():
+            base_h = brain.model.model(
+                input_ids=ids_t, output_hidden_states=True, use_cache=False
+            ).hidden_states[brain.l_read][0].float()
+
+            handle = resid_module(brain.model, brain.l_steer).register_forward_hook(hook)
+            try:
+                steered_h = brain.model.model(
+                    input_ids=ids_t, output_hidden_states=True, use_cache=False
+                ).hidden_states[brain.l_read][0].float()
+                gen_kw = dict(
+                    max_new_tokens=32,
+                    do_sample=True,
+                    temperature=0.8,
+                    top_p=0.9,
+                    repetition_penalty=1.15,
+                    pad_token_id=brain.tok.eos_token_id,
+                    use_cache=False,
+                )
+                if bad_ids:
+                    gen_kw["bad_words_ids"] = bad_ids
+                out_ids = brain.model.generate(ids_t, **gen_kw)
+            finally:
+                handle.remove()
+
+            # Read outgoing goal from nudge tokens (if nudged) or new thought tokens
+            new_toks = out_ids[0, ids_t.shape[1] :]
+            thought = brain.tok.decode(new_toks, skip_special_tokens=True).strip()
+            if nudge and ids_t.shape[1] > nudge_prefix_len:
+                gist = steered_h[nudge_prefix_len:].mean(0) - brain.mu
+            elif len(new_toks) > 0:
+                full_h = brain.model.model(
+                    input_ids=out_ids, output_hidden_states=True, use_cache=False
+                ).hidden_states[brain.l_read][0].float()
+                gist = full_h[ids_t.shape[1] :].mean(0) - brain.mu
+            else:
+                gist = steered_h.mean(0) - brain.mu
+
+        delta_h = (steered_h - base_h).mean(0)
+        effect = float(delta_h.norm())
+        seeing = [] if blind else decode_delta_words(delta_h, k=6)
+        g = (unit(gist) - qm) @ M
+        return unit(g), thought, seeing, effect
+
     try:
         while True:
-            with lock: mode=state["mode"]; paused=state["paused"]; strength=state["fatigue"]; nudge=state["nudge"]
-            if paused: time.sleep(.15); continue
-            im=room.frame(); v=eye.encode(im); error=0 if expected is None else float((v-expected).norm())
-            if mode!=previous_mode: goal.zero_(); fatigue.zero_(); last=0; previous_mode=mode
-            if time.monotonic()-last>4:
-                M=S if mode=="shuffled" else R
-                goal,thought,seeing,effect=think(v,M,mode in ("blind","zero"),nudge)
-                if mode=="zero": goal.zero_()
-                with lock: state.update(thought=thought,seeing=seeing,sensory_effect=effect,thought_frame=jpg(im))
-                last=time.monotonic()
-            with torch.no_grad():
-                candidates=pred(v.expand(len(A),-1),A.to(a.device)); candidates[0].zero_()
-                fatigue=.95*fatigue+.05*unit(v-center)
-                target=goal-strength*fatigue if mode!="zero" else torch.zeros_like(goal)
-                scores=unit(candidates)@target; j=int(scores.argmax())
-                expected=v+candidates[j]
-            room.move(A[j]); trail.append(room.pose.tolist()); trail=trail[-300:]
             with lock:
-                state.update(frame=jpg(room.frame()),trail=trail,action=NAMES[j],error=error,scores=scores.tolist(),step=state["step"]+1)
-                record={k:state[k] for k in ("mode","step","action","error","scores","sensory_effect","thought","seeing")}
-                record["pose"]=room.pose.tolist()
-            with open("live_log.jsonl","a",encoding="utf8") as f: f.write(json.dumps(record)+"\n")
-            time.sleep(.18)
-    except KeyboardInterrupt: pass
-    finally: server.shutdown(); server.server_close()
-if __name__=="__main__": main()
+                mode = state["mode"]
+                paused = state["paused"]
+                strength = state["fatigue"]
+                nudge = state["nudge"]
+            if paused:
+                time.sleep(0.15)
+                continue
+
+            im = room.frame()
+            v = eye.encode(im)
+            error = 0.0 if expected is None else float((v - expected).norm())
+
+            if mode != previous_mode:
+                goal.zero_()
+                fatigue.zero_()
+                last_think = 0.0
+                last_action = 0
+                previous_mode = mode
+
+            if nudge != previous_nudge:
+                last_think = 0.0
+                previous_nudge = nudge
+
+            if time.monotonic() - last_think > 4.0:
+                M = S if mode == "shuffled" else R
+                goal, thought, seeing, effect = think(v, M, mode in ("blind", "zero"), nudge)
+                if thought:
+                    history.append(thought)
+                    history = history[-3:]
+                if mode == "zero":
+                    goal.zero_()
+                with lock:
+                    state.update(
+                        thought=thought,
+                        seeing=seeing,
+                        sensory_effect=effect,
+                        thought_frame=jpg(im),
+                    )
+                last_think = time.monotonic()
+
+            with torch.no_grad():
+                pred_deltas = pred_delta(v.expand(len(A), -1), all_actions_oh)
+                pred_deltas[0].zero_()
+
+                if a.lookahead == "exact":
+                    cand_ims = [im] + [room.frame(room.step_pose(room.pose, A[k])) for k in range(1, len(A))]
+                    next_views = eye.encode_batch(cand_ims)
+                else:
+                    next_views = v.unsqueeze(0) + pred_deltas
+
+                fatigue = 0.90 * fatigue + 0.10 * unit(v - center)
+                if mode == "zero":
+                    scores = torch.zeros(len(A), device=a.device)
+                else:
+                    target = goal - strength * fatigue
+                    scores = unit(next_views - center) @ target
+                    if last_action in OPPOSITE:
+                        scores[OPPOSITE[last_action]] -= 0.015
+                j = int(scores.argmax())
+                expected = v + pred_deltas[j]
+
+            prev_pose = room.pose.copy()
+            room.move(A[j])
+            last_action = j
+            if np.linalg.norm(room.pose[:2] - prev_pose[:2]) > 1e-4 or abs(room.pose[2] - prev_pose[2]) > 1e-4:
+                trail.append(room.pose.tolist())
+                trail = trail[-600:]
+
+            with lock:
+                state.update(
+                    frame=jpg(room.frame()),
+                    trail=trail,
+                    action=NAMES[j],
+                    error=error,
+                    scores=[round(float(x), 4) for x in scores.tolist()],
+                    step=state["step"] + 1,
+                )
+                record = {
+                    k: state[k]
+                    for k in ("mode", "step", "action", "error", "scores", "sensory_effect", "thought", "seeing")
+                }
+                record["pose"] = room.pose.tolist()
+
+            with open("live_log.jsonl", "a", encoding="utf8") as f:
+                f.write(json.dumps(record) + "\n")
+            time.sleep(0.18)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()
