@@ -1,5 +1,7 @@
 # Experiment — silent embodied J-space
 
+Edit: Chat insta was taking shortcuts. Astra 6.3 is fixing them in Experiment4
+
 ![pic](picc.png)
 
 A prototype, not a demonstrated result. Reuses buddy/brain.py, pack.py and qwen.py verbatim from LilBuddy6. The body is a new minimal perspective-rendered room, not SmartFly's oscillatory controller.
